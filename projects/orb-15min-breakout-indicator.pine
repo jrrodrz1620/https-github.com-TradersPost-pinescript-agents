@@ -8,6 +8,11 @@
 // 3. The breakout candle must also pass a volume confirmation filter
 //    (volume > average volume x multiplier).
 // 4. The signal fires at the close of the breakout candle - no repainting.
+// 5. Candlestick pattern confirmation (reclaim of the OR low): after price
+//    trades below the OR low, a hammer-style candle (long lower wick >= 2x
+//    body) or a bullish harami arms a long setup (triangle below the bar).
+//    If that bar or the next one closes back above the OR low, the regular
+//    BUY signal fires and a label shows which pattern triggered it.
 //
 // The opening range is pulled from the 15-minute timeframe with a
 // non-repainting request.security() call, so the range is exact even though
@@ -15,7 +20,7 @@
 // ============================================================================
 
 //@version=6
-indicator("15m ORB Breakout Signals", shorttitle = "ORB 15m", overlay = true, max_boxes_count = 500)
+indicator("15m ORB Breakout Signals", shorttitle = "ORB 15m", overlay = true, max_boxes_count = 500, max_labels_count = 500)
 
 // ============================================================================
 // INPUTS
@@ -24,6 +29,7 @@ indicator("15m ORB Breakout Signals", shorttitle = "ORB 15m", overlay = true, ma
 const string GRP_OR  = "Opening Range"
 const string GRP_SIG = "Breakout Signals"
 const string GRP_VOL = "Volume Confirmation"
+const string GRP_PAT = "Candlestick Pattern Confirmation"
 const string GRP_VIS = "Visuals"
 
 orTf       = input.timeframe("15", "Opening range length", group = GRP_OR, tooltip = "Timeframe of the opening range candle. 15 = the first 15 minutes.")
@@ -40,6 +46,15 @@ freshCross  = input.bool(false, "Require fresh close through level", group = GRP
 useVolume  = input.bool(true, "Require volume confirmation", group = GRP_VOL)
 volLen     = input.int(20, "Volume average length", minval = 1, group = GRP_VOL)
 volMult    = input.float(1.5, "Volume multiplier", minval = 0.1, step = 0.1, group = GRP_VOL, tooltip = "Breakout candle volume must be greater than the average of the previous N candles times this multiplier.")
+
+useHammer     = input.bool(true, "Hammer (long lower wick)", group = GRP_PAT, tooltip = "Small-bodied candle whose lower wick is at least the multiplier x the body. Arms a long setup when it trades below the OR low.")
+wickSide      = input.string("Lower wick", "Hammer wick side", options = ["Lower wick", "Upper wick (classic inverted hammer)"], group = GRP_PAT, tooltip = "Lower wick = the pattern as specified (a classic hammer). Upper wick = the textbook inverted hammer.")
+wickMult      = input.float(2.0, "Wick / body ratio", minval = 1.0, step = 0.5, group = GRP_PAT)
+maxBodyPct    = input.float(35, "Max body % of candle range", minval = 1, maxval = 100, group = GRP_PAT, tooltip = "Defines a small body for the hammer.")
+useHarami     = input.bool(true, "Bullish harami", group = GRP_PAT, tooltip = "Small green candle whose body sits fully inside the prior red candle's body.")
+trendLen      = input.int(20, "Downtrend EMA length", minval = 2, group = GRP_PAT, tooltip = "Downtrend = close below a falling EMA of this length.")
+patVolume     = input.bool(false, "Pattern entries also need volume confirmation", group = GRP_PAT)
+patIgnoreMax  = input.bool(true, "Pattern entries ignore 'Max signals per day'", group = GRP_PAT, tooltip = "A breakdown SELL usually uses the day's signal before a reclaim can happen. ON lets one pattern BUY per day through anyway.")
 
 showBox    = input.bool(true, "Show opening range box", group = GRP_VIS)
 showLevels = input.bool(true, "Show range high / low lines", group = GRP_VIS)
@@ -68,6 +83,11 @@ var int    orTime       = na
 var int    signalsToday = 0
 var string lastSignal   = "None"
 var box    orBox        = na
+var bool   brokeBelow   = false   // a candle has closed below the OR low today
+var bool   patternArmed = false   // pattern printed below the OR low, waiting for a reclaim
+var int    armedBar     = na
+var string armedName    = ""
+var bool   patternUsed  = false   // one pattern BUY per day
 
 isOrCandle = not na(htfTime) and hour(htfTime, tz) == orHour and minute(htfTime, tz) == orMinute
 newRange   = isOrCandle and (na(orTime) or htfTime != orTime)
@@ -78,6 +98,11 @@ if newRange
     orTime       := htfTime
     signalsToday := 0
     lastSignal   := "None"
+    brokeBelow   := false
+    patternArmed := false
+    armedBar     := na
+    armedName    := ""
+    patternUsed  := false
     if showBox
         orBox := box.new(orTime, orHigh, time, orLow, xloc = xloc.bar_time, border_color = color.new(#2962ff, 40), bgcolor = colBox, text = "ORB 15m", text_color = color.new(#2962ff, 20), text_size = size.small, text_halign = text.align_left, text_valign = text.align_top)
 
@@ -112,13 +137,62 @@ canSignal  = rangeLive and inEntryWindow and signalsToday < maxSignals and barst
 allowBuy   = direction != "Sell only"
 allowSell  = direction != "Buy only"
 
-buySignal  = canSignal and allowBuy  and closeAbove and volOk
-sellSignal = canSignal and allowSell and closeBelow and volOk
+breakoutBuy = canSignal and allowBuy  and closeAbove and volOk
+sellSignal  = canSignal and allowSell and closeBelow and volOk
+
+// ============================================================================
+// CANDLESTICK PATTERN CONFIRMATION (uses the OR high / low above - no recalculation)
+// ============================================================================
+
+body      = math.abs(close - open)
+candleRng = high - low
+lowerWick = math.min(open, close) - low
+upperWick = high - math.max(open, close)
+longWick  = wickSide == "Lower wick" ? lowerWick : upperWick
+shortWick = wickSide == "Lower wick" ? upperWick : lowerWick
+
+isHammer = useHammer and candleRng > 0 and body <= candleRng * maxBodyPct / 100 and longWick >= wickMult * body and longWick > shortWick
+isHarami = useHarami and close[1] < open[1] and close > open and open >= close[1] and close <= open[1] and body < math.abs(close[1] - open[1])
+
+trendEma   = ta.ema(close, trendLen)
+downtrend  = close < trendEma and trendEma < trendEma[1]
+
+// Setup: pattern trades below the OR low, in a downtrend or after a break below the OR low
+setupZone  = rangeLive and barstate.isconfirmed and low < orLow and (downtrend or brokeBelow or close < orLow)
+hammerSet  = setupZone and isHammer
+haramiSet  = setupZone and isHarami and not hammerSet
+newSetup   = hammerSet or haramiSet
+
+if newSetup
+    patternArmed := true
+    armedBar     := bar_index
+    armedName    := hammerSet ? (wickSide == "Lower wick" ? "Hammer" : "Inverted Hammer") : "Bullish Harami"
+
+// Trigger: the pattern bar itself or the next bar closes back above the OR low
+patternWindowOk = patternArmed and bar_index - armedBar <= 1
+canPattern      = rangeLive and inEntryWindow and allowBuy and barstate.isconfirmed and not patternUsed and (patIgnoreMax or signalsToday < maxSignals) and (not patVolume or volOk)
+patternBuy      = canPattern and patternWindowOk and close > orLow
+firedPattern    = armedName
+
+// Disarm once the reclaim fires or the two-bar window has passed
+if patternBuy or (patternArmed and bar_index - armedBar >= 1 and not patternBuy)
+    patternArmed := false
+
+// Track the break below the OR low (after the setup check so it reflects prior bars)
+if rangeLive and barstate.isconfirmed and close < orLow
+    brokeBelow := true
+
+buySignal = breakoutBuy or patternBuy
 
 if buySignal
     signalsToday += 1
-    lastSignal   := "BUY @ " + str.tostring(close, format.mintick)
-    alert('{"ticker":"' + syminfo.ticker + '","action":"buy","price":"' + str.tostring(close, format.mintick) + '"}', alert.freq_once_per_bar_close)
+    if patternBuy
+        patternUsed := true
+    string reason = patternBuy and not breakoutBuy ? firedPattern : "ORB breakout"
+    lastSignal   := "BUY @ " + str.tostring(close, format.mintick) + (patternBuy and not breakoutBuy ? " (" + firedPattern + ")" : "")
+    alert('{"ticker":"' + syminfo.ticker + '","action":"buy","price":"' + str.tostring(close, format.mintick) + '","reason":"' + reason + '"}', alert.freq_once_per_bar_close)
+    if patternBuy and not breakoutBuy
+        label.new(bar_index, low, "BUY\n" + firedPattern, style = label.style_label_up, yloc = yloc.belowbar, color = color.new(#26a69a, 0), textcolor = color.white, size = size.small)
 
 if sellSignal
     signalsToday += 1
@@ -133,8 +207,13 @@ plot(showLevels and rangeLive ? orHigh : na, "ORB High", colHigh, 2, plot.style_
 plot(showLevels and rangeLive ? orLow  : na, "ORB Low",  colLow,  2, plot.style_linebr)
 plot(showLevels and rangeLive ? orMid  : na, "ORB Mid",  color.new(color.gray, 40), 1, plot.style_linebr)
 
-plotshape(buySignal,  "Buy signal",  shape.labelup,   location.belowbar, color.new(#26a69a, 0), text = "BUY",  textcolor = color.white, size = size.small)
+plotshape(breakoutBuy, "Buy signal", shape.labelup,   location.belowbar, color.new(#26a69a, 0), text = "BUY",  textcolor = color.white, size = size.small)
 plotshape(sellSignal, "Sell signal", shape.labeldown, location.abovebar, color.new(#ef5350, 0), text = "SELL", textcolor = color.white, size = size.small)
+
+// Pattern setups printed below the OR low (flag armed)
+plotshape(hammerSet, "Hammer setup", shape.triangleup, location.belowbar, color.new(color.aqua, 0), size = size.small)
+plotshape(haramiSet, "Harami setup", shape.triangleup, location.belowbar, color.new(color.fuchsia, 0), size = size.small)
+plot(patternArmed ? 1 : 0, "Pattern armed", display = display.data_window)
 
 // Highlight breakout candles that closed outside the range but FAILED volume confirmation
 rejected = showReject and canSignal and useVolume and not volOk and ((allowBuy and closeAbove) or (allowSell and closeBelow))
@@ -145,6 +224,8 @@ plotshape(rejected, "Low-volume breakout (ignored)", shape.xcross, location.abov
 // ============================================================================
 
 alertcondition(buySignal,  "ORB BUY",  "ORB BUY: {{ticker}} closed above the 15m opening range high with volume confirmation at {{close}}")
+alertcondition(patternBuy, "ORB PATTERN BUY", "ORB PATTERN BUY: {{ticker}} reclaimed the opening range low after a hammer / bullish harami at {{close}}")
+alertcondition(newSetup,   "ORB PATTERN SETUP", "ORB PATTERN SETUP: {{ticker}} printed a hammer / bullish harami below the opening range low at {{close}}")
 alertcondition(sellSignal, "ORB SELL", "ORB SELL: {{ticker}} closed below the 15m opening range low with volume confirmation at {{close}}")
 
 // ============================================================================
