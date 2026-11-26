@@ -223,7 +223,7 @@ plotshape(rejected, "Low-volume breakout (ignored)", shape.xcross, location.abov
 // ALERTS
 // ============================================================================
 
-alertcondition(buySignal,  "ORB BUY",  "ORB BUY: {{ticker}} closed above the 15m opening range high with volume confirmation at {{close}}")
+alertcondition(buySignal,  "ORB BUY",  "ORB BUY: {{ticker}} breakout above the 15m opening range high or pattern reclaim of the low at {{close}}")
 alertcondition(patternBuy, "ORB PATTERN BUY", "ORB PATTERN BUY: {{ticker}} reclaimed the opening range low after a hammer / bullish harami at {{close}}")
 alertcondition(newSetup,   "ORB PATTERN SETUP", "ORB PATTERN SETUP: {{ticker}} printed a hammer / bullish harami below the opening range low at {{close}}")
 alertcondition(sellSignal, "ORB SELL", "ORB SELL: {{ticker}} closed below the 15m opening range low with volume confirmation at {{close}}")
